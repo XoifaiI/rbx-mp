@@ -2,14 +2,15 @@
 --!optimize 2
 
 --[=[
-	Stores: finds values in a capture's KVStore blocks. The stores are grouped by kind once, and a lookup asks
-	every store of a kind in block order, falling back to the generic stores when the capture has none of that
-	kind. Keys are built from LibMP's query numbers. Frame descriptors are split across Frames stores by frame
-	id, so a frame asks only the store that holds it
+	Stores: finds values in a capture's KVStore blocks. The stores between two positions in the container's
+	block order are grouped by kind once, and a lookup asks every store of a kind in block order, falling back
+	to the generic stores when there are none of that kind; GetLatest asks them newest first and stops at the
+	first that holds the key. Keys are built from LibMP's query numbers. Frame descriptors are split across
+	Frames stores by frame id, so a frame asks only the store that holds it
 
 	Return type: the Stores module table
 	Example usage:
-		local Found = Stores.Group(Blocks)
+		local Found = Stores.Group(Blocks, 1, #Blocks.Order)
 		local TimerIds = Stores.GetAll(Found, Stores.Kind.LongTerm, Stores.Key(14))
 --]=]
 
@@ -52,14 +53,16 @@ function Stores.IdKey(Operation: number, Id: number): number
 	return bit32.bor(bit32.lshift(Operation, 24), bit32.band(Id, ID_MASK))
 end
 
-function Stores.Group(Blocks: Container): Stores
+function Stores.Group(Blocks: Container, First: number, Last: number): Stores
 	local ByKind: { [number]: { number } } = {}
-	for _, Id in Blocks.Order do
-		if Blocks.BlockType[Id] ~= TYPE_KV_STORE then
+	local Order, BlockType, TypeMeta = Blocks.Order, Blocks.BlockType, Blocks.TypeMeta
+	for Position = First, Last do
+		local Id = Order[Position]
+		if BlockType[Id] ~= TYPE_KV_STORE then
 			continue
 		end
 
-		local Kind = Blocks.TypeMeta[Id]
+		local Kind = TypeMeta[Id]
 		if Kind > LAST_KIND then
 			Kind = GENERIC
 		end
@@ -102,6 +105,18 @@ function Stores.GetAll(self: Stores, Kind: number, Key: number): { number }
 	return Values
 end
 
+function Stores.GetLatest(self: Stores, Kind: number, Key: number): { number }
+	local Values = {}
+	local List = Of(self, Kind)
+	for Index = #List, 1, -1 do
+		KVStore.GetAll(self.Blocks, List[Index], Key, Values)
+		if #Values > 0 then
+			break
+		end
+	end
+	return Values
+end
+
 local function TableAt(self: Stores, Low: number?, High: number?): number?
 	if not Low or not High then
 		return nil
@@ -132,7 +147,7 @@ function Stores.FrameTable(self: Stores, Key: number, FrameId: number): number?
 
 	local Blocks = self.Blocks
 	for Index = 1, #List - 1 do
-		if FrameId <= Blocks.MetadataHigh[List[Index]] then
+		if FrameId <= Blocks.Metadata1High[List[Index]] then
 			return (TableAt(self, KVStore.Get(Blocks, List[Index], Key)))
 		end
 	end

@@ -143,8 +143,10 @@ local function Build(Entries: { Entry }, Specs: { FrameSpec }): (Container, { Ti
 		Encoding = {},
 		BlockType = { [BLOCK] = 1050 },
 		TypeMeta = { [BLOCK] = 0 },
-		MetadataLow = { [BLOCK] = 0 },
-		MetadataHigh = { [BLOCK] = 0 },
+		Metadata0Low = { [BLOCK] = 0 },
+		Metadata0High = { [BLOCK] = 0 },
+		Metadata1Low = { [BLOCK] = 0 },
+		Metadata1High = { [BLOCK] = 0 },
 	}
 	return Blocks, Frames
 end

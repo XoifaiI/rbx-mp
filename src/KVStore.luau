@@ -6,7 +6,8 @@
 	Every pointer inside a store is a byte offset from the block's payload, and 0 is null. GetAll appends every
 	word of every value, so a value of three words adds three entries. Double reads back a double the writer
 	stored as two words, which drops its lowest 4 bits. Samples splits such words, three to a sample, into
-	frame ids and values, each value a double or two 30-bit halves of a whole number
+	frame ids and values, each value a double or two 30-bit halves of a whole number. SampleAtFrame finds the
+	value at one frame id by guessing its place from the first and last ids, then scanning toward it
 
 	Return type: the KVStore module table
 	Example usage:
@@ -45,7 +46,7 @@ end
 KVStore.Hash = Hash
 
 local function ValueLineLength(self: Container, Store: number): number
-	return buffer.readu16(self.Data, self.PayloadStart[Store] + self.MetadataLow[Store] + 4)
+	return buffer.readu16(self.Data, self.PayloadStart[Store] + self.Metadata1Low[Store] + 4)
 end
 
 @native
@@ -53,7 +54,7 @@ local function FindValue(self: Container, Store: number, Key: number): (number?,
 	local Data = self.Data
 	local Start = self.PayloadStart[Store]
 	local StoreSize = self.Size[Store]
-	local Config = Start + self.MetadataLow[Store]
+	local Config = Start + self.Metadata1Low[Store]
 	local L1Bits = buffer.readu8(Data, Config)
 	local L2Bits = buffer.readu8(Data, Config + 1)
 	local LineLength = buffer.readu16(Data, Config + 2)
@@ -228,6 +229,36 @@ function KVStore.Samples(Words: { number }, IsDouble: boolean): (Samples?, strin
 	local Values = table.create(Count) :: { number }
 	DecodeSamples(Words, IsDouble, Count, FrameIds, Values)
 	return { FrameIds = FrameIds, Values = Values }, nil
+end
+
+function KVStore.SampleAtFrame(Found: Samples, FrameId: number): number?
+	local FrameIds = Found.FrameIds
+	local Count = #FrameIds
+	if Count == 0 or FrameId < FrameIds[1] or FrameId > FrameIds[Count] then
+		return nil
+	end
+	local First, Last = FrameIds[1], FrameIds[Count]
+	if First == Last then
+		return if FrameId == First then Found.Values[1] else nil
+	end
+
+	local Guess = (FrameId - First) * (Count - 1) // (Last - First) + 1
+	if FrameIds[Guess] == FrameId then
+		return Found.Values[Guess]
+	end
+	local Step = if FrameIds[Guess] < FrameId then 1 else -1
+	local Index = Guess + Step
+	while Index >= 1 and Index <= Count do
+		local Here = FrameIds[Index]
+		if Here == FrameId then
+			return Found.Values[Index]
+		end
+		if (Step == 1 and Here > FrameId) or (Step == -1 and Here < FrameId) then
+			break
+		end
+		Index += Step
+	end
+	return nil
 end
 
 return KVStore

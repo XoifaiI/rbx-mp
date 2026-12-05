@@ -4,10 +4,14 @@
 --[=[
 	MicroProfile: reads MicroProfiler data in plain Luau, LibMP without its WebAssembly. Opens a capture in any
 	container form, a .x.html dump included, and answers what LibMP's Session does: frames, timers, threads,
-	groups and counters, found by id or by name mask, label text, the platform, place and time samples, and the
-	timeline of a range of frames, filtered, with its labels and events when asked. Control drives the profiler
-	and copies out its slots. Lookups go through the capture's own hash tables, and each descriptor and label
-	text is read once and kept
+	groups and counters, found by id or by name mask, label text, the platform, place and time samples, the
+	timeline of a range of frames, and LibMP's log and counter iterators. Control drives the profiler and
+	copies out its slots. Lookups go through the capture's own hash tables, and each descriptor and label text
+	is read once and kept
+
+	A streamed capture holds tracks of segments, and every answer but the track list comes from the segment
+	selected, the first one when the capture is opened. Selecting another reads its frame range and tick rates
+	again and forgets every kept descriptor and label; a segment with no frames cannot be selected
 
 	Return type: the MicroProfile module table
 	Example usage:
@@ -19,14 +23,18 @@
 
 local Container = require("@self/Container")
 local Control = require("@self/Control")
+local CounterIterator = require("@self/CounterIterator")
 local Descriptors = require("@self/Descriptors")
 local Filter = require("@self/Filter")
 local FlatBuffers = require("@self/FlatBuffers")
 local KVStore = require("@self/KVStore")
 local Labels = require("@self/Labels")
+local LogIterator = require("@self/LogIterator")
 local Masks = require("@self/Masks")
+local Selection = require("@self/Selection")
 local Stores = require("@self/Stores")
 local Timeline = require("@self/Timeline")
+local Tracks = require("@self/Tracks")
 
 type Container = Container.Container
 type Stores = Stores.Stores
@@ -40,8 +48,15 @@ export type Timer = Descriptors.Timer
 export type Thread = Descriptors.Thread
 export type Group = Descriptors.Group
 export type Counter = Descriptors.Counter
-
 export type Samples = KVStore.Samples
+export type Track = Tracks.Track
+export type Segment = Tracks.Segment
+export type AppType = Tracks.AppType
+export type LogIterator = LogIterator.LogIterator
+export type LogIteratorConfig = LogIterator.Config
+export type LogIteratorState = LogIterator.State
+export type CounterIterator = CounterIterator.CounterIterator
+export type CounterIteratorState = CounterIterator.State
 
 type ProfileImpl = {
 	__index: ProfileImpl,
@@ -57,6 +72,7 @@ type ProfileImpl = {
 	CounterIds: (self: Profile) -> { number },
 	TimerIdsInGroup: (self: Profile, GroupId: number) -> { number },
 	CounterSamples: (self: Profile, Id: number) -> (Samples?, string?),
+	LastCounterSample: (self: Profile, Id: number) -> (number?, number?),
 	PlaceIdSamples: (self: Profile) -> (Samples?, string?),
 	UtcTimestampSamples: (self: Profile) -> (Samples?, string?),
 	PlatformInfo: (self: Profile) -> string?,
@@ -65,11 +81,23 @@ type ProfileImpl = {
 	FindThreadIds: (self: Profile, Mask: string, CaseSensitive: boolean?) -> { number },
 	FindGroupIds: (self: Profile, Mask: string, CaseSensitive: boolean?) -> { number },
 	FindCounterIds: (self: Profile, Mask: string, CaseSensitive: boolean?) -> { number },
+	FindTimerIdsByGroupName: (self: Profile, Mask: string, CaseSensitive: boolean?) -> { number },
+	FindTimerId: (self: Profile, Mask: string, CaseSensitive: boolean?) -> number?,
+	FindThreadId: (self: Profile, Mask: string, CaseSensitive: boolean?) -> number?,
+	FindGroupId: (self: Profile, Mask: string, CaseSensitive: boolean?) -> number?,
+	FindCounterId: (self: Profile, Mask: string, CaseSensitive: boolean?) -> number?,
 	Timeline: (self: Profile, First: number, Last: number, Filter: Filter?) -> (Timeline?, string?),
+	LogIterator: (self: Profile, Config: LogIterator.Config?) -> LogIterator,
+	CounterIterator: (self: Profile, Roots: { number }?) -> CounterIterator,
+	SelectTrack: (self: Profile, Index: number) -> (boolean, string?),
+	SelectSegment: (self: Profile, Index: number) -> (boolean, string?),
 }
 
 export type Profile = setmetatable<{
 	Blocks: Container,
+	Tracks: { Track },
+	SelectedTrack: number?,
+	SelectedSegment: number?,
 	Stores: Stores,
 	FirstFrame: number,
 	LastFrame: number,
@@ -89,7 +117,6 @@ local SHORT_TERM = Stores.Kind.ShortTerm
 local LONG_TERM = Stores.Kind.LongTerm
 local COUNTERS = Stores.Kind.Counters
 
-local GLOBAL_DESC = 1
 local GENERAL_INFO = 2
 local COUNTER_IDS = 10
 local COUNTER_DESC = 11
@@ -99,14 +126,12 @@ local TIMER_IDS = 14
 local TIMER_DESC = 15
 local THREAD_IDS = 16
 local THREAD_DESC = 17
-local THREAD_ID_GPU = 18
-local FRAME_ID_MIN = 30
-local FRAME_ID_MAX = 31
 local FRAME_DESC = 32
 local LABEL_REGIONS = 42
 local COUNTER_SAMPLES = 50
 local PLACE_ID_SAMPLES = 51
 local UTC_TIMESTAMP_SAMPLES = 52
+local WORDS_PER_SAMPLE = 3
 
 local Profile = {} :: ProfileImpl
 Profile.__index = Profile
@@ -116,6 +141,7 @@ local MicroProfile = {}
 MicroProfile.ScopeLayout = Timeline.ScopeLayout
 MicroProfile.LabelLayout = Timeline.LabelLayout
 MicroProfile.EventLayout = Timeline.EventLayout
+MicroProfile.SampleAtFrame = KVStore.SampleAtFrame
 MicroProfile.Control = Control
 function MicroProfile.ClearCaches()
 	require("@self/Base64").ClearCaches()
@@ -221,6 +247,18 @@ function Profile.CounterSamples(self: Profile, Id: number): (Samples?, string?)
 	return SamplesOf(Words, true, `counter {Id}`)
 end
 
+function Profile.LastCounterSample(self: Profile, Id: number): (number?, number?)
+	if type(Id) ~= "number" then
+		error(`LastCounterSample takes a counter id, not {Id}`, 2)
+	end
+	local Words = Stores.GetLatest(self.Stores, COUNTERS, Stores.IdKey(COUNTER_SAMPLES, Id))
+	local Count = #Words
+	if Count < WORDS_PER_SAMPLE then
+		return nil, nil
+	end
+	return Words[Count - 2], KVStore.Double(Words[Count - 1], Words[Count])
+end
+
 function Profile.PlaceIdSamples(self: Profile): (Samples?, string?)
 	local Words = Stores.GetAll(self.Stores, SHORT_TERM, Stores.Key(PLACE_ID_SAMPLES))
 	return SamplesOf(Words, false, "the place id list")
@@ -260,47 +298,76 @@ local function IsMask(Mask: unknown, CaseSensitive: unknown): boolean
 	return type(Mask) == "string" and (CaseSensitive == nil or type(CaseSensitive) == "boolean")
 end
 
-function Profile.FindTimerIds(self: Profile, Mask: string, CaseSensitive: boolean?): { number }
-	if not IsMask(Mask, CaseSensitive) then
-		error(`FindTimerIds takes a mask string and an optional boolean, not {Mask} and {CaseSensitive}`, 2)
+local function NameOf(self: Profile, Describe: (Profile, number) -> { read Name: string }?): (Id: number) -> string?
+	return function(Id: number): string?
+		local Found = Describe(self, Id)
+		return if Found then Found.Name else nil
 	end
-	return Masks.FindNamed(Mask, CaseSensitive == true, self:TimerIds(), function(Id: number): string?
-		local Timer = self:Timer(Id)
-		return if Timer then Timer.Name else nil
-	end)
 end
 
-function Profile.FindThreadIds(self: Profile, Mask: string, CaseSensitive: boolean?): { number }
-	if not IsMask(Mask, CaseSensitive) then
-		error(`FindThreadIds takes a mask string and an optional boolean, not {Mask} and {CaseSensitive}`, 2)
-	end
-	return Masks.FindNamed(Mask, CaseSensitive == true, self:ThreadIds(), function(Id: number): string?
-		local Thread = self:Thread(Id)
-		return if Thread then Thread.Name else nil
-	end)
-end
-
-function Profile.FindGroupIds(self: Profile, Mask: string, CaseSensitive: boolean?): { number }
-	if not IsMask(Mask, CaseSensitive) then
-		error(`FindGroupIds takes a mask string and an optional boolean, not {Mask} and {CaseSensitive}`, 2)
-	end
+local function GroupIds(self: Profile): { number }
 	local Ids = table.create(self:GroupCount()) :: { number }
 	for Id = 1, self:GroupCount() do
 		Ids[Id] = Id
 	end
-	return Masks.FindNamed(Mask, CaseSensitive == true, Ids, function(Id: number): string?
-		local Group = self:Group(Id)
-		return if Group then Group.Name else nil
+	return Ids
+end
+
+local function FindTimers(self: Profile, Mask: string, CaseSensitive: boolean): { number }
+	return Masks.FindNamed(Mask, CaseSensitive, self:TimerIds(), NameOf(self, Profile.Timer))
+end
+
+local function FindThreads(self: Profile, Mask: string, CaseSensitive: boolean): { number }
+	return Masks.FindNamed(Mask, CaseSensitive, self:ThreadIds(), NameOf(self, Profile.Thread))
+end
+
+local function FindGroups(self: Profile, Mask: string, CaseSensitive: boolean): { number }
+	return Masks.FindNamed(Mask, CaseSensitive, GroupIds(self), NameOf(self, Profile.Group))
+end
+
+local function FindCounters(self: Profile, Mask: string, CaseSensitive: boolean): { number }
+	return Masks.FindCounters(Mask, CaseSensitive, self:CounterIds(), function(Id: number): Masks.Node?
+		return self:Counter(Id)
 	end)
 end
 
-function Profile.FindCounterIds(self: Profile, Mask: string, CaseSensitive: boolean?): { number }
-	if not IsMask(Mask, CaseSensitive) then
-		error(`FindCounterIds takes a mask string and an optional boolean, not {Mask} and {CaseSensitive}`, 2)
+local function Finder<T>(Name: string, Find: (Profile, string, boolean) -> T): (Profile, string, boolean?) -> T
+	return function(self: Profile, Mask: string, CaseSensitive: boolean?): T
+		if not IsMask(Mask, CaseSensitive) then
+			error(`{Name} takes a mask string and an optional boolean, not {Mask} and {CaseSensitive}`, 2)
+		end
+		return Find(self, Mask, CaseSensitive == true)
 	end
-	return Masks.FindCounters(Mask, CaseSensitive == true, self:CounterIds(), function(Id: number): Masks.Node?
-		return self:Counter(Id)
+end
+
+local function FirstOf(Find: (Profile, string, boolean) -> { number }): (Profile, string, boolean) -> number?
+	return function(self: Profile, Mask: string, CaseSensitive: boolean): number?
+		return Find(self, Mask, CaseSensitive)[1]
+	end
+end
+
+local function FindTimersByGroup(self: Profile, Mask: string, CaseSensitive: boolean): { number }
+	local GroupName = NameOf(self, Profile.Group)
+	return Masks.FindNamed(Mask, CaseSensitive, self:TimerIds(), function(Id: number): string?
+		local Timer = self:Timer(Id)
+		return if Timer then GroupName(Timer.GroupId) else nil
 	end)
+end
+
+Profile.FindTimerIds = Finder("FindTimerIds", FindTimers)
+Profile.FindThreadIds = Finder("FindThreadIds", FindThreads)
+Profile.FindGroupIds = Finder("FindGroupIds", FindGroups)
+Profile.FindCounterIds = Finder("FindCounterIds", FindCounters)
+Profile.FindTimerIdsByGroupName = Finder("FindTimerIdsByGroupName", FindTimersByGroup)
+Profile.FindTimerId = Finder("FindTimerId", FirstOf(FindTimers))
+Profile.FindThreadId = Finder("FindThreadId", FirstOf(FindThreads))
+Profile.FindGroupId = Finder("FindGroupId", FirstOf(FindGroups))
+Profile.FindCounterId = Finder("FindCounterId", FirstOf(FindCounters))
+
+local function Bind<A..., R...>(self: Profile, Method: (Profile, A...) -> R...): (A...) -> R...
+	return function(...: A...): R...
+		return Method(self, ...)
+	end
 end
 
 function Profile.Timeline(self: Profile, First: number, Last: number, Chosen: Filter?): (Timeline?, string?)
@@ -325,12 +392,97 @@ function Profile.Timeline(self: Profile, First: number, Last: number, Chosen: Fi
 		table.insert(Frames, Frame)
 	end
 
-	local Options = Filter.Options(Chosen or {}, self.GpuThread, function(): { number }
-		return self:ThreadIds()
-	end, function(GroupId: number): { number }
-		return self:TimerIdsInGroup(GroupId)
-	end)
+	local Options =
+		Filter.Options(Chosen or {}, self.GpuThread, Bind(self, Profile.ThreadIds), Bind(self, Profile.TimerIdsInGroup))
 	return Timeline.Walk(self.Blocks, Frames, Options)
+end
+
+function Profile.LogIterator(self: Profile, Config: LogIterator.Config?): LogIterator
+	local Problem = if Config == nil then nil else LogIterator.Problem(Config)
+	if Problem then
+		error(`LogIterator {Problem}`, 2)
+	end
+	return LogIterator.New({
+		Blocks = self.Blocks,
+		GpuThread = function(): number
+			return self.GpuThread
+		end,
+		FrameRange = function(): (number, number)
+			return self.FirstFrame, self.LastFrame
+		end,
+		Frame = Bind(self, Profile.Frame),
+		Label = Bind(self, Profile.Label),
+		ThreadIds = Bind(self, Profile.ThreadIds),
+		TimerIdsInGroup = Bind(self, Profile.TimerIdsInGroup),
+	}, Config or {})
+end
+
+function Profile.CounterIterator(self: Profile, Roots: { number }?): CounterIterator
+	if Roots ~= nil and type(Roots) ~= "table" then
+		error(`CounterIterator takes a list of root counter ids, not {Roots}`, 2)
+	end
+	return CounterIterator.New({
+		CounterIds = Bind(self, Profile.CounterIds),
+		Counter = Bind(self, Profile.Counter),
+	}, Roots)
+end
+
+local function Select(self: Profile, TrackIndex: number, SegmentIndex: number?): (boolean, string?)
+	if self.SelectedTrack == TrackIndex and self.SelectedSegment == SegmentIndex then
+		return true, nil
+	end
+	local Chosen, Problem =
+		Selection.Read(self.Blocks, Selection.Range(self.Blocks, self.Tracks, TrackIndex, SegmentIndex))
+	if not Chosen then
+		return false, `track {TrackIndex} segment {SegmentIndex or "(none)"} {Problem}`
+	end
+
+	self.SelectedTrack = TrackIndex
+	self.SelectedSegment = SegmentIndex
+	self.Stores = Chosen.Stores
+	self.FirstFrame = Chosen.FirstFrame
+	self.LastFrame = Chosen.LastFrame
+	self.TickToMsCpu = Chosen.TickToMsCpu
+	self.TickToMsGpu = Chosen.TickToMsGpu
+	self.GpuThread = Chosen.GpuThread
+	self.Frames = {}
+	self.Timers = {}
+	self.Threads = {}
+	self.Groups = {}
+	self.Counters = {}
+	self.LabelRegions = nil
+	self.LabelTexts = {}
+	return true, nil
+end
+
+local function IsPosition(Value: unknown): boolean
+	return type(Value) == "number" and Value == math.floor(Value)
+end
+
+function Profile.SelectTrack(self: Profile, Index: number): (boolean, string?)
+	if not IsPosition(Index) then
+		error(`SelectTrack takes a track number counted from 1, not {Index}`, 2)
+	end
+	local Track = self.Tracks[Index]
+	if not Track then
+		return false, `the capture has {#self.Tracks} tracks, so no track {Index}`
+	end
+	return Select(self, Index, if #Track.Segments > 0 then 1 else nil)
+end
+
+function Profile.SelectSegment(self: Profile, Index: number): (boolean, string?)
+	if not IsPosition(Index) then
+		error(`SelectSegment takes a segment number counted from 1, not {Index}`, 2)
+	end
+	local TrackIndex = self.SelectedTrack
+	if not TrackIndex then
+		return false, "the capture has no tracks, so no segments"
+	end
+	local Segments = self.Tracks[TrackIndex].Segments
+	if not Segments[Index] then
+		return false, `track {TrackIndex} has {#Segments} segments, so no segment {Index}`
+	end
+	return Select(self, TrackIndex, Index)
 end
 
 function MicroProfile.Open(Data: buffer): (Profile?, string?)
@@ -343,27 +495,25 @@ function MicroProfile.Open(Data: buffer): (Profile?, string?)
 		return nil, Problem
 	end
 
-	local Found = Stores.Group(Blocks)
-	local GlobalLow, GlobalHigh = Stores.Get(Found, SHORT_TERM, Stores.Key(GLOBAL_DESC))
-	local GlobalAt = if GlobalLow and GlobalHigh then Container.Locate(Blocks, GlobalLow, GlobalHigh, 8) else nil
-	if not GlobalAt then
-		return nil, "the capture has no tick rates (GlobalDesc)"
-	end
-
-	local FirstFrame = Stores.Get(Found, SHORT_TERM, Stores.Key(FRAME_ID_MIN))
-	local LastFrame = Stores.Get(Found, SHORT_TERM, Stores.Key(FRAME_ID_MAX))
-	if not FirstFrame or not LastFrame or FirstFrame == 0 or FirstFrame > LastFrame then
-		return nil, "the capture holds no frames"
+	local Found = Tracks.Scan(Blocks)
+	local TrackIndex = if #Found > 0 then 1 else nil
+	local SegmentIndex = if TrackIndex and #Found[TrackIndex].Segments > 0 then 1 else nil
+	local Chosen, SelectionProblem = Selection.Read(Blocks, Selection.Range(Blocks, Found, TrackIndex, SegmentIndex))
+	if not Chosen then
+		return nil, `the capture {SelectionProblem}`
 	end
 
 	local self = {
 		Blocks = Blocks,
-		Stores = Found,
-		FirstFrame = FirstFrame,
-		LastFrame = LastFrame,
-		TickToMsCpu = buffer.readf32(Blocks.Data, GlobalAt),
-		TickToMsGpu = buffer.readf32(Blocks.Data, GlobalAt + 4),
-		GpuThread = Stores.Get(Found, LONG_TERM, Stores.Key(THREAD_ID_GPU)) or 0,
+		Tracks = Found,
+		SelectedTrack = TrackIndex,
+		SelectedSegment = SegmentIndex,
+		Stores = Chosen.Stores,
+		FirstFrame = Chosen.FirstFrame,
+		LastFrame = Chosen.LastFrame,
+		TickToMsCpu = Chosen.TickToMsCpu,
+		TickToMsGpu = Chosen.TickToMsGpu,
+		GpuThread = Chosen.GpuThread,
 		Frames = {},
 		Timers = {},
 		Threads = {},

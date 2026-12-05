@@ -75,8 +75,10 @@ local Blocks: Container = {
 	Encoding = {},
 	BlockType = { [BLOCK] = 1050 },
 	TypeMeta = { [BLOCK] = 1 },
-	MetadataLow = { [BLOCK] = 0 },
-	MetadataHigh = { [BLOCK] = 0 },
+	Metadata0Low = { [BLOCK] = 0 },
+	Metadata0High = { [BLOCK] = 0 },
+	Metadata1Low = { [BLOCK] = 0 },
+	Metadata1High = { [BLOCK] = 0 },
 }
 
 local Regions = Labels.Regions(Blocks, Words)

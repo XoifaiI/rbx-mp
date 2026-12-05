@@ -6,8 +6,10 @@
 	or some bytes past one, into a position in a block's raw payload. Headers are binary, or hex text in a
 	.x.html dump; payloads are raw, Base64, an LZ4 frame, or Base64 of one. A binary container of raw blocks is
 	read where it is, its index trusted first as LibMP does; any other is decoded once into a new raw
-	container. Encoding and StoredSize hold only the blocks that are not raw. The Base64 and LZ4 decoders are
-	required by the first block that needs them, so a raw capture never loads them
+	container. Each block keeps its type and its second metadata word as u32 halves, and track and segment
+	markers, types 2070 to 2081, their first as well; Encoding and StoredSize hold only the blocks that are not
+	raw. The Base64 and LZ4 decoders are required by the first block that needs them, so a raw capture never
+	loads them
 
 	Text offsets count characters as if the dump began with "<!--", even when only the comment's body is given
 
@@ -30,8 +32,10 @@ export type Container = {
 	Encoding: { [number]: number },
 	BlockType: { [number]: number },
 	TypeMeta: { [number]: number },
-	MetadataLow: { [number]: number },
-	MetadataHigh: { [number]: number },
+	Metadata0Low: { [number]: number },
+	Metadata0High: { [number]: number },
+	Metadata1Low: { [number]: number },
+	Metadata1High: { [number]: number },
 }
 
 type Form = {
@@ -65,6 +69,8 @@ local PADDING = 61
 local TYPE_TERMINATOR = 1031
 local TYPE_GLOBAL_INDEX = 1033
 local TYPE_DATA = 1050
+local TYPE_TRACK_START = 2070
+local TYPE_SEGMENT_FINISH = 2081
 
 local BINARY: Form = { HeaderSize = HEADER_SIZE, TrailerSize = TRAILER_SIZE, MissingStart = 0, IsText = false }
 local TEXT: Form = { HeaderSize = 64, TrailerSize = 48, MissingStart = 0, IsText = true }
@@ -95,8 +101,10 @@ local function New(Data: buffer): Container
 		Encoding = {},
 		BlockType = {},
 		TypeMeta = {},
-		MetadataLow = {},
-		MetadataHigh = {},
+		Metadata0Low = {},
+		Metadata0High = {},
+		Metadata1Low = {},
+		Metadata1High = {},
 	}
 end
 
@@ -187,8 +195,12 @@ local function Register(
 	end
 	self.BlockType[Id] = BlockType
 	self.TypeMeta[Id] = buffer.readu8(Header, HeaderStart + 18)
-	self.MetadataLow[Id] = Low
-	self.MetadataHigh[Id] = High
+	if BlockType >= TYPE_TRACK_START and BlockType <= TYPE_SEGMENT_FINISH then
+		self.Metadata0Low[Id] = buffer.readu32(Header, HeaderStart)
+		self.Metadata0High[Id] = buffer.readu32(Header, HeaderStart + 4)
+	end
+	self.Metadata1Low[Id] = Low
+	self.Metadata1High[Id] = High
 	return nil
 end
 
@@ -418,9 +430,12 @@ local function Unpack(self: Container): (Container?, string?)
 		local Size = self.Size[Id]
 		if At == 0 then
 			buffer.writeu32(Data, 4, MAGIC_FORMAT)
+		else
+			buffer.writeu32(Data, At, self.Metadata0Low[Id] or 0)
+			buffer.writeu32(Data, At + 4, self.Metadata0High[Id] or 0)
 		end
-		buffer.writeu32(Data, At + 8, self.MetadataLow[Id])
-		buffer.writeu32(Data, At + 12, self.MetadataHigh[Id])
+		buffer.writeu32(Data, At + 8, self.Metadata1Low[Id])
+		buffer.writeu32(Data, At + 12, self.Metadata1High[Id])
 		buffer.writeu16(Data, At + 16, self.BlockType[Id])
 		buffer.writeu8(Data, At + 18, self.TypeMeta[Id])
 		buffer.writeu32(Data, At + 20, Id)
