@@ -1,0 +1,6 @@
+{
+	"name": "MicroProfile",
+	"tree": {
+		"$path": "src"
+	}
+}
