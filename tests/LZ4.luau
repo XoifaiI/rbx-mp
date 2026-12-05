@@ -1,7 +1,8 @@
 --[=[
 	LZ4 tests: frames written by the reference lz4 library (scripts/lz4_vectors.py), linked and independent
 	blocks, every block size, checksums, stored content sizes and incompressible data, each decoded at an
-	offset between guard bytes. Then frames that are cut short, damaged or too big for the room given
+	offset between guard bytes. Then frames that are cut short, damaged or too big for the room given, which
+	must not be written past
 
 	Run from the project root: zune run tests/LZ4.luau
 --]=]
@@ -113,6 +114,30 @@ local function CheckBadFrames()
 	local FarBack = buffer.fromstring("\x04\x22\x4D\x18\x60\x40\x82\x06\x00\x00\x00\x10\x41\x09\x00\x00\x00\x00\x00")
 	local _, TooFar = LZ4.DecodeFrame(FarBack, 0, buffer.len(FarBack), Output, 0, Size)
 	Check("a match reaching before the frame is a problem", TooFar ~= nil, TooFar)
+
+	local HalfOffset = buffer.fromstring("\x04\x22\x4D\x18\x60\x40\x82\x03\x00\x00\x00\x10\x41\x01\x00\x00\x00\x00")
+	local _, Half = LZ4.DecodeFrame(HalfOffset, 0, buffer.len(HalfOffset), Output, 0, Size)
+	Check("a block ending inside an offset is a problem", Half ~= nil, Half)
+end
+
+local function CheckRoomTooSmall()
+	for _, Name in { "linked_text", "runs" } do
+		local Frame = Fixture(`{Name}.lz4`)
+		local Size = buffer.len(Fixture(`{Name}.bin`))
+		for Short = 1, 64 do
+			local Room = Size - Short
+			local Output = buffer.create(Room + LEAD)
+			buffer.fill(Output, 0, GUARD)
+
+			local Written = LZ4.DecodeFrame(Frame, 0, buffer.len(Frame), Output, 0, Room)
+			local Untouched = true
+			for Index = Room, Room + LEAD - 1 do
+				Untouched = Untouched and buffer.readu8(Output, Index) == GUARD
+			end
+			Check(`{Name} in a room {Short} bytes short is a problem`, Written == nil)
+			Check(`{Name} in a room {Short} bytes short is not written past`, Untouched)
+		end
+	end
 end
 
 local function CheckWrongContentSize()
@@ -130,6 +155,7 @@ end
 
 CheckReferenceFrames()
 CheckBadFrames()
+CheckRoomTooSmall()
 CheckWrongContentSize()
 
 print(`{Passes} passed, {Failures} failed`)

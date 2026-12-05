@@ -3,7 +3,7 @@
 
 --[=[
 	LZ4: decodes an LZ4 frame held in part of one buffer into part of another. A block may copy from earlier
-	blocks of its frame, so a frame is always decoded into one place. Short copies write a whole 8 or 16 bytes,
+	blocks of its frame, so a frame is always decoded into one place. Short copies write a whole 8, 16 or 32 bytes,
 	so anything in the room given past the bytes decoded may be overwritten. Block and content checksums are
 	skipped, not verified; dictionaries are not supported
 
@@ -70,22 +70,17 @@ local function DecodeBlock(
 				Literals += Extra
 			until Extra ~= 255
 		end
-		if At + Literals > BlockEnd or Out + Literals > OutputEnd then
-			return nil
-		end
 		if Literals <= 8 and At + 8 <= BlockEnd and Out + 8 <= OutputEnd then
 			buffer.writef64(Output, Out, buffer.readf64(Input, At))
+		elseif At + Literals > BlockEnd or Out + Literals > OutputEnd then
+			return nil
 		elseif Literals > 0 then
 			CopyBytes(Output, Out, Input, At, Literals)
 		end
 		At += Literals
 		Out += Literals
-		if At == BlockEnd then
-			return Out
-		end
-
 		if At + 2 > BlockEnd then
-			return nil
+			return if At == BlockEnd then Out else nil
 		end
 		local Distance = buffer.readu16(Input, At)
 		At += 2
@@ -104,14 +99,19 @@ local function DecodeBlock(
 				Length += Extra
 			until Extra ~= 255
 		end
-		if Out + Length > OutputEnd then
-			return nil
-		end
 		local From = Out - Distance
 		if Distance >= 8 and Length <= 16 and Out + 16 <= OutputEnd then
 			buffer.writef64(Output, Out, buffer.readf64(Output, From))
 			buffer.writef64(Output, Out + 8, buffer.readf64(Output, From + 8))
 			Out += Length
+		elseif Distance >= 8 and Length <= 32 and Out + 32 <= OutputEnd then
+			buffer.writef64(Output, Out, buffer.readf64(Output, From))
+			buffer.writef64(Output, Out + 8, buffer.readf64(Output, From + 8))
+			buffer.writef64(Output, Out + 16, buffer.readf64(Output, From + 16))
+			buffer.writef64(Output, Out + 24, buffer.readf64(Output, From + 24))
+			Out += Length
+		elseif Out + Length > OutputEnd then
+			return nil
 		elseif Distance >= Length then
 			CopyBytes(Output, Out, Output, From, Length)
 			Out += Length
